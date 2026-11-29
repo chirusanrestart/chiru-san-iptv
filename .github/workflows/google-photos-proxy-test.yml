@@ -1,0 +1,140 @@
+name: Google Photos Range Proxy Test
+
+on:
+  push:
+    branches: ["main", "master"]
+    paths:
+      - ".github/workflows/google-photos-proxy-test.yml"
+  workflow_dispatch:
+    inputs:
+      album_url:
+        description: "Public Google Photos shared album URL"
+        required: true
+        type: string
+        default: "https://photos.app.goo.gl/ajtsMofx5CtcwDdh8"
+
+jobs:
+  test-proxy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install project dependencies
+        run: npm install --no-audit --no-fund
+
+      - name: Extract a video and test the Grok HTTP Range proxy
+        env:
+          ALBUM_URL: ${{ inputs.album_url || 'https://photos.app.goo.gl/ajtsMofx5CtcwDdh8' }}
+        run: |
+          node --input-type=module <<'NODE'
+          import http from "node:http";
+          import { fetchImageUrls } from "@marcus5914/google-photos-album-image-url-fetch";
+
+          const albumUrl = process.env.ALBUM_URL;
+          console.log("Album URL:", albumUrl);
+          const items = await fetchImageUrls(albumUrl);
+          if (!Array.isArray(items)) throw new Error("Album extractor did not return an array.");
+
+          const videos = items.filter(item => item?.isVideo && item?.videoUrl);
+          console.log("Album items:", items.length);
+          console.log("Videos with direct URLs:", videos.length);
+          if (!videos.length) throw new Error("No playable video URL was extracted from the shared album.");
+
+          const targetUrl = videos[0].videoUrl;
+          console.log("Testing first video:", videos[0].filename || videos[0].name || videos[0].uid || "(unnamed)");
+          console.log("Direct URL host:", new URL(targetUrl).host);
+
+          const PORT = 3090;
+          const server = http.createServer(async (req, res) => {
+            try {
+              const parsed = new URL(req.url, `http://127.0.0.1:${PORT}`);
+              if (parsed.pathname !== "/proxy" || !parsed.searchParams.get("url")) {
+                res.writeHead(400, { "Content-Type": "text/plain" });
+                return res.end("Use: /proxy?url=URL_DO_GOOGLE");
+              }
+              const url = parsed.searchParams.get("url");
+              const range = req.headers.range;
+              const headers = {
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36",
+                "Accept": "*/*",
+                "Accept-Encoding": "identity"
+              };
+              if (range) headers.Range = range;
+
+              const upstream = await fetch(url, { headers, redirect: "follow" });
+              if (!upstream.ok && upstream.status !== 206) {
+                res.writeHead(upstream.status);
+                return res.end(`Erro ao buscar o vídeo: ${upstream.status}`);
+              }
+
+              const out = { "Access-Control-Allow-Origin": "*", "Accept-Ranges": "bytes" };
+              for (const [source, dest] of [
+                ["content-type", "Content-Type"],
+                ["content-length", "Content-Length"],
+                ["content-range", "Content-Range"]
+              ]) {
+                const value = upstream.headers.get(source);
+                if (value) out[dest] = value;
+              }
+              res.writeHead(upstream.status, out);
+
+              if (!upstream.body) return res.end();
+              const reader = upstream.body.getReader();
+              try {
+                while (true) {
+                  const { done, value } = await reader.read();
+                  if (done) break;
+                  if (!res.write(value)) await new Promise(resolve => res.once("drain", resolve));
+                }
+                res.end();
+              } catch (error) {
+                console.error("Proxy stream error:", error.message);
+                if (!res.destroyed) res.destroy(error);
+              }
+            } catch (error) {
+              console.error("Proxy error:", error.message);
+              if (!res.headersSent) res.writeHead(500);
+              res.end("Internal proxy error");
+            }
+          });
+
+          await new Promise((resolve, reject) => {
+            server.once("error", reject);
+            server.listen(PORT, "127.0.0.1", resolve);
+          });
+
+          try {
+            const proxyUrl = `http://127.0.0.1:${PORT}/proxy?url=${encodeURIComponent(targetUrl)}`;
+            const response = await fetch(proxyUrl, { headers: { Range: "bytes=0-65535" } });
+            console.log("Proxy HTTP status:", response.status);
+            console.log("Proxy Content-Type:", response.headers.get("content-type"));
+            console.log("Proxy Content-Range:", response.headers.get("content-range"));
+            console.log("Proxy Content-Length:", response.headers.get("content-length"));
+            console.log("Proxy Accept-Ranges:", response.headers.get("accept-ranges"));
+
+            if (response.status !== 206) {
+              await response.body?.cancel();
+              throw new Error(`Expected HTTP 206 for Range request, got ${response.status}`);
+            }
+            const contentRange = response.headers.get("content-range");
+            if (!contentRange || !/^bytes 0-\d+\//i.test(contentRange)) {
+              await response.body?.cancel();
+              throw new Error("Missing or invalid Content-Range header.");
+            }
+            const bytes = new Uint8Array(await response.arrayBuffer());
+            console.log("Bytes received through proxy:", bytes.byteLength);
+            if (!bytes.byteLength || bytes.byteLength > 65536) {
+              throw new Error("Unexpected byte count for the requested 64 KiB range.");
+            }
+            console.log("PASS: Google Photos extraction + Grok proxy + HTTP Range streaming.");
+          } finally {
+            await new Promise(resolve => server.close(resolve));
+          }
+          NODE
